@@ -24,6 +24,7 @@ enum ArtifactProgress {
 type WorkflowRun = {
   id: number;
   status: string;
+  conclusion?: string | null;
   run_started_at: string | null;
   created_at: string;
   html_url: string;
@@ -73,6 +74,7 @@ export default function App() {
   const [latestWorkflow, setLatestWorkflow] = useState<WorkflowRun | null>(null);
   const [artifact, setArtifact] = useState<FirmwareArtifact | null>(null);
   const [firmware, setFirmware] = useState<ArrayBuffer | null>(null);
+  const [customFlashArmed, setCustomFlashArmed] = useState(false);
   const [customFlashStatus, setCustomFlashStatus] = useState('');
   const [error, setError] = useState<unknown>(null);
   const optionsUrl = chrome.runtime.getURL('options/index.html');
@@ -98,8 +100,10 @@ export default function App() {
       setLayoutGeometry(qmk_layout.geometry);
     }
 
+    document.dispatchEvent(new CustomEvent('oryx-custom-firmware-disarm'));
     setArtifact(null);
     setFirmware(null);
+    setCustomFlashArmed(false);
     setCustomFlashStatus('');
     setArtifactProgress(ArtifactProgress.IDLE);
 
@@ -153,10 +157,25 @@ export default function App() {
     }
     console.log('workflow data: ', workflows.data);
     setLatestWorkflow(newLatestWorkflow);
-    // No need to get artifact data if workflow hasn't changed or is in progress
+    const runChanged = newLatestWorkflow.id !== latestWorkflow?.id;
+    if (runChanged) {
+      document.dispatchEvent(new CustomEvent('oryx-custom-firmware-disarm'));
+      setArtifact(null);
+      setFirmware(null);
+      setCustomFlashArmed(false);
+      setCustomFlashStatus('');
+      setArtifactProgress(ArtifactProgress.IDLE);
+    }
+    const isCompleted =
+      newLatestWorkflow.status === WorkflowStatus.COMPLETED || newLatestWorkflow.status === WorkflowStatus.SUCCESS;
+    const isSuccess =
+      isCompleted && (!newLatestWorkflow.conclusion || newLatestWorkflow.conclusion === WorkflowStatus.SUCCESS);
+    // No need to get artifact data if workflow hasn't changed or hasn't finished successfully
     if (
-      (newLatestWorkflow.id == latestWorkflow?.id && newLatestWorkflow.status == latestWorkflow?.status) ||
-      newLatestWorkflow.status == WorkflowStatus.IN_PROGRESS
+      (!runChanged &&
+        newLatestWorkflow.status === latestWorkflow?.status &&
+        newLatestWorkflow.conclusion === latestWorkflow?.conclusion) ||
+      !isSuccess
     ) {
       return;
     }
@@ -170,6 +189,7 @@ export default function App() {
       owner,
       repo,
       run_id,
+      headers,
     });
     const matchingArtifact = (artifacts?.data?.artifacts ?? []).find(
       (item: FirmwareArtifact) => item.name === expectedArtifactName && !item.expired,
@@ -179,6 +199,7 @@ export default function App() {
       setArtifactProgress(ArtifactProgress.FETCHED);
       if (webUsbAvailable) {
         try {
+          setError(null);
           const downloaded = await downloadFirmwareFromArtifact(owner, repo, matchingArtifact.id, token, geometry);
           setFirmware(downloaded.firmware);
         } catch (downloadError) {
@@ -199,16 +220,29 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    const onCustomFirmwareUsed = () => setCustomFlashStatus('Oryx is using the custom build');
+    const onCustomFirmwareUsed = () => {
+      setCustomFlashArmed(false);
+      setCustomFlashStatus('Oryx is using the custom build');
+    };
     const onCustomFirmwareError = (event: Event) => {
       const detail = (event as CustomEvent<string>).detail;
+      setCustomFlashArmed(false);
       setCustomFlashStatus(detail || 'Oryx could not use the custom firmware');
+    };
+    const onCustomFirmwareExpired = () => {
+      setCustomFlashArmed(false);
+      setCustomFlashStatus(
+        'Custom build timed out before Oryx requested firmware — click Flash custom build again before flashing.',
+      );
     };
     document.addEventListener('oryx-custom-firmware-used', onCustomFirmwareUsed);
     document.addEventListener('oryx-custom-firmware-error', onCustomFirmwareError);
+    document.addEventListener('oryx-custom-firmware-expired', onCustomFirmwareExpired);
     return () => {
       document.removeEventListener('oryx-custom-firmware-used', onCustomFirmwareUsed);
       document.removeEventListener('oryx-custom-firmware-error', onCustomFirmwareError);
+      document.removeEventListener('oryx-custom-firmware-expired', onCustomFirmwareExpired);
+      document.dispatchEvent(new CustomEvent('oryx-custom-firmware-disarm'));
     };
   }, []);
 
@@ -238,8 +272,15 @@ export default function App() {
     }
   };
 
+  const cancelCustomFlash = () => {
+    document.dispatchEvent(new CustomEvent('oryx-custom-firmware-disarm'));
+    setCustomFlashArmed(false);
+    setCustomFlashStatus('Custom build disarmed');
+  };
+
   const saveCustomBuildToKeyboard = () => {
     if (!firmware) return;
+    setError(null);
     if (document.documentElement.dataset.oryxCustomFirmwareBridge !== 'ready') {
       setError(new Error('Oryx’s flashing flow is not ready yet. Reload the Oryx page and try again.'));
       return;
@@ -254,10 +295,13 @@ export default function App() {
     }
 
     try {
-      setCustomFlashStatus('Opening Oryx with the custom build…');
+      setCustomFlashArmed(true);
+      setCustomFlashStatus('Armed custom build — waiting for Oryx to request firmware…');
       document.dispatchEvent(new CustomEvent('oryx-custom-firmware-arm', { detail: toBase64(firmware) }));
       saveButton.click();
     } catch (flashError) {
+      document.dispatchEvent(new CustomEvent('oryx-custom-firmware-disarm'));
+      setCustomFlashArmed(false);
       setCustomFlashStatus('Could not start Oryx’s flash flow');
       setError(flashError);
     }
@@ -345,6 +389,14 @@ export default function App() {
                   );
                 case WorkflowStatus.SUCCESS:
                 case WorkflowStatus.COMPLETED:
+                  if (latestWorkflow.conclusion && latestWorkflow.conclusion !== WorkflowStatus.SUCCESS) {
+                    return (
+                      <a href={latestWorkflow.html_url} target="_blank" rel="noreferrer">
+                        Latest workflow (started at {workflowDate(latestWorkflow)}) finished with{' '}
+                        {latestWorkflow.conclusion}, click to open Github.
+                      </a>
+                    );
+                  }
                   return (
                     <div className="flex flex-wrap items-center gap-2">
                       <a href={latestWorkflow.html_url} target="_blank" rel="noreferrer">
@@ -365,6 +417,7 @@ export default function App() {
                                     {customFlashStatus}
                                   </span>
                                 )}
+                                {customFlashArmed && <Button onClick={cancelCustomFlash}>Cancel custom</Button>}
                                 {firmware && webUsbAvailable && (
                                   <Button
                                     onClick={saveCustomBuildToKeyboard}

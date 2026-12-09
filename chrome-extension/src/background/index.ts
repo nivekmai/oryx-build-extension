@@ -80,8 +80,12 @@ async function downloadFirmwareArtifact(request: ArtifactDownloadRequest): Promi
   };
 }
 
-chrome.runtime.onMessage.addListener((message: unknown, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message: unknown, sender, sendResponse) => {
   if (!isArtifactDownloadRequest(message)) return false;
+  if (sender.id !== chrome.runtime.id || !sender.url?.startsWith('https://configure.zsa.io/')) {
+    sendResponse({ ok: false, error: 'Unauthorized firmware download request origin.' });
+    return false;
+  }
 
   void downloadFirmwareArtifact(message)
     .then(sendResponse)

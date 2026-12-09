@@ -46,16 +46,12 @@ const manifest = {
   ],
   web_accessible_resources: [
     {
-      resources: [
-        '*.js',
-        '*.css',
-        '*.svg',
-        'content-ui/oryx-flash-bridge.js',
-        'icon-128.png',
-        'icon-34.png',
-        'options/index.html',
-      ],
+      resources: ['*.js', '*.css', '*.svg', 'icon-128.png', 'icon-34.png', 'options/index.html'],
       matches: ['*://*/*'],
+    },
+    {
+      resources: ['content-ui/oryx-flash-bridge.js'],
+      matches: ['https://configure.zsa.io/*'],
     },
   ],
 };
